@@ -2,14 +2,12 @@ package builder
 
 import (
 	"fmt"
-	"os"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/addy-47/dockerz/internal/config"
-	"github.com/addy-47/dockerz/internal/display"
 	"github.com/addy-47/dockerz/internal/discovery"
+	"github.com/addy-47/dockerz/internal/display"
 	"github.com/addy-47/dockerz/internal/logging"
 )
 
@@ -27,24 +25,24 @@ type ResourceAwareConfig struct {
 func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult, maxProcesses int, disp ...*display.Display) ([]BuildResult, Summary) {
 	startTime := time.Now()
 
+	// Never start zero workers: 0 means "use the default" (see build.yaml docs).
+	if maxProcesses <= 0 {
+		maxProcesses = 4
+	}
+
 	// Get the status display if provided (TTY mode)
 	var statusDisplay *display.Display
 	if len(disp) > 0 {
 		statusDisplay = disp[0]
 	}
 
-	// Create build.log file
-	logFile, err := os.OpenFile("build.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-	if err != nil {
-		if logger != nil {
-			logger.Warn(logging.CATEGORY_BUILD, fmt.Sprintf("Failed to create build.log file: %v", err))
-		}
-	} else {
-		defer logFile.Close()
-		fmt.Fprintf(logFile, "=== Dockerz Build Log ===\n")
-		fmt.Fprintf(logFile, "Started at: %s\n", startTime.Format("2006-01-02 15:04:05"))
-		fmt.Fprintf(logFile, "Services to build: %d\n", len(discoveryResult.Services))
-		fmt.Fprintf(logFile, "Max processes: %d\n\n", maxProcesses)
+	// build.log is owned by the logger (see logging.NewLogger). Do not open a
+	// second writer here: two append handles interleave lines without locking.
+	if logger != nil {
+		logger.Debug(logging.CATEGORY_BUILD, "=== Dockerz Build Log ===")
+		logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("Started at: %s", startTime.Format("2006-01-02 15:04:05")))
+		logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("Services to build: %d", len(discoveryResult.Services)))
+		logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("Max processes: %d", maxProcesses))
 	}
 
 	// Resource-aware scheduling configuration from config
@@ -86,6 +84,9 @@ func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult,
 			pushConcurrency = 2
 		}
 		pushMgr = NewPushManager(cfg, pushConcurrency)
+		// A non-nil display means the live in-place ANSI display is active.
+		// Push output must not be teed raw to the terminal in that mode.
+		pushMgr.liveDisplay = statusDisplay != nil
 		pushMgr.Start()
 		if logger != nil {
 			logger.Info(logging.CATEGORY_BUILD, fmt.Sprintf("Parallel pushes enabled: max_concurrent=%d", pushConcurrency))
@@ -94,23 +95,24 @@ func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult,
 
 	// Prepare build tasks: wire ProgressCallback to the display (if active)
 	// so that each Docker --progress=plain line updates the live status.
-	// ServiceName (YAML name) is used for display identification — it may
-	// differ from ImageName (Docker image name, e.g. "kb-pipeline" vs "kbpipeline").
+	// Service Path is the unique display ID; Name is display-only and may
+	// collide across services (it may also differ from ImageName).
 	tasks := make([]BuildTask, 0, len(discoveryResult.Services))
 	for _, service := range discoveryResult.Services {
-		svcName := service.Name // capture for closure
+		svcID := service.Path // capture for closure; unique key for display matching
 		task := BuildTask{
 			ServicePath: service.Path,
 			ServiceName: service.Name,
 			ImageName:   service.ImageName,
 			Tag:         service.Tag,
+			Spec:        service.Spec,
 			Config:      cfg,
 			NeedsBuild:  service.NeedsBuild,
 			Quiet:       statusDisplay != nil,
 		}
 		if statusDisplay != nil {
 			task.ProgressCb = func(name, line string) {
-				statusDisplay.Update(svcName, line)
+				statusDisplay.Update(svcID, line)
 			}
 		}
 		tasks = append(tasks, task)
@@ -119,10 +121,6 @@ func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult,
 	if logger != nil {
 		logger.Info(logging.CATEGORY_BUILD, fmt.Sprintf("Starting parallel builds for %d services with max_processes=%d", len(tasks), maxProcesses))
 	}
-	if logFile != nil {
-		fmt.Fprintf(logFile, "Starting parallel builds for %d services with max_processes=%d\n", len(tasks), maxProcesses)
-	}
-
 	// Channel to receive results
 	resultsChan := make(chan BuildResult, len(tasks))
 
@@ -158,9 +156,9 @@ func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult,
 
 				sem <- struct{}{} // Acquire semaphore
 
-				// Report build start to status display (use ServiceName, not ImageName)
+				// Report build start to status display (unique ID = ServicePath)
 				if statusDisplay != nil {
-					statusDisplay.ServiceStarted(task.ServiceName)
+					statusDisplay.ServiceStarted(task.ServicePath)
 				}
 
 				if !task.Quiet && logger != nil {
@@ -168,17 +166,28 @@ func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult,
 				}
 				result := BuildDockerImage(task)
 
+				// Release the build slot before QueuePush: QueuePush can block
+				// when the push queue is full, and holding a slot while blocked
+				// would stall other builds. Exactly one release per acquire:
+				// this is the only release site, reached unconditionally on
+				// every path after acquire above. Capacity currently equals the
+				// worker count, so this adds no parallelism today; it keeps the
+				// acquire/release pair correct if the two are ever decoupled.
+				// TODO: requeue a blocked push task to get real concurrency.
+				<-sem
+
 				// Queue push if build was successful and push is requested
 				if result.Status == "success" && result.PushStatus == "queued" && pushMgr != nil {
 					if statusDisplay != nil {
-						statusDisplay.ServicePushStarted(task.ServiceName)
+						statusDisplay.ServicePushStarted(task.ServicePath)
 					}
+					// QueuePush outside mapMu so its blocking send cannot stall
+					// other workers storing their results; lock only the store.
+					pushChan := pushMgr.QueuePush(result.Image, task.ServicePath)
 					mapMu.Lock()
-					pushResultsMap[result.Image] = pushMgr.QueuePush(result.Image, task.ServicePath)
+					pushResultsMap[result.Service] = pushChan
 					mapMu.Unlock()
 				}
-
-				<-sem // Release semaphore
 
 				resultsChan <- result
 				if !task.Quiet && logger != nil {
@@ -198,13 +207,12 @@ func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult,
 	results := make([]BuildResult, 0, len(tasks))
 	for result := range resultsChan {
 		results = append(results, result)
-		if logFile != nil {
-			fmt.Fprintf(logFile, "[%s] Service: %s, Image: %s, Status: %s",
-				time.Now().Format("15:04:05"), result.Service, result.Image, result.Status)
+		if logger != nil {
+			msg := fmt.Sprintf("Service: %s, Image: %s, Status: %s", result.Service, result.Image, result.Status)
 			if result.Status == "failed" {
-				fmt.Fprintf(logFile, ", Build Output: %s", result.BuildOutput)
+				msg += fmt.Sprintf(", Build Output: %s", result.BuildOutput)
 			}
-			fmt.Fprintf(logFile, "\n")
+			logger.Debug(logging.CATEGORY_BUILD, msg)
 		}
 	}
 
@@ -218,23 +226,22 @@ func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult,
 		pushMgr.Stop()
 
 		for i, result := range results {
-			if resChan, exists := pushResultsMap[result.Image]; exists {
+			if resChan, exists := pushResultsMap[result.Service]; exists {
 				pushRes := <-resChan
 				results[i].PushStatus = pushRes.Status
 				results[i].PushOutput = pushRes.Output
 
 				// Report per-push completion to display immediately
 				if statusDisplay != nil {
-					svcName := serviceDisplayName(result)
 					buildTime := result.EndTime.Sub(result.StartTime)
 					if pushRes.Status == "success" {
-						statusDisplay.ServiceDone(svcName, result.Image, buildTime, 0)
+						statusDisplay.ServiceDone(result.Service, result.Image, buildTime, 0)
 					} else {
 						errMsg := pushRes.Output
 						if errMsg == "" {
 							errMsg = "push failed"
 						}
-						statusDisplay.ServiceFailed(svcName, errMsg)
+						statusDisplay.ServiceFailed(result.Service, errMsg)
 					}
 				}
 			}
@@ -243,17 +250,16 @@ func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult,
 		// No push — report build completion per service
 		if statusDisplay != nil {
 			for _, result := range results {
-				svcName := serviceDisplayName(result)
 				buildTime := result.EndTime.Sub(result.StartTime)
 				switch result.Status {
 				case "success":
-					statusDisplay.ServiceDone(svcName, result.Image, buildTime, 0)
+					statusDisplay.ServiceDone(result.Service, result.Image, buildTime, 0)
 				case "failed":
 					errMsg := result.BuildOutput
 					if errMsg == "" {
 						errMsg = "build failed"
 					}
-					statusDisplay.ServiceFailed(svcName, errMsg)
+					statusDisplay.ServiceFailed(result.Service, errMsg)
 				default:
 					// skipped — no report needed
 				}
@@ -286,46 +292,31 @@ func BuildImages(cfg *config.Config, discoveryResult *discovery.DiscoveryResult,
 		Duration:         totalDuration,
 	}
 
-	// Write final summary to log file
-	if logFile != nil {
-		fmt.Fprintf(logFile, "\n=== Build Summary ===\n")
-		fmt.Fprintf(logFile, "Total services: %d\n", summary.TotalServices)
-		fmt.Fprintf(logFile, "Successful builds: %d\n", summary.SuccessfulBuilds)
-		fmt.Fprintf(logFile, "Failed builds: %d\n", summary.FailedBuilds)
-		fmt.Fprintf(logFile, "Duration: %v\n", summary.Duration)
-		fmt.Fprintf(logFile, "Completed at: %s\n", time.Now().Format("2006-01-02 15:04:05"))
+	// Write final summary to the log file through the logger.
+	if logger != nil {
+		logger.Debug(logging.CATEGORY_BUILD, "=== Build Summary ===")
+		logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("Total services: %d", summary.TotalServices))
+		logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("Successful builds: %d", summary.SuccessfulBuilds))
+		logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("Failed builds: %d", summary.FailedBuilds))
+		logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("Duration: %v", summary.Duration))
+		logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("Completed at: %s", time.Now().Format("2006-01-02 15:04:05")))
 		if summary.FailedBuilds > 0 {
-			fmt.Fprintf(logFile, "\nFailed builds:\n")
+			logger.Debug(logging.CATEGORY_BUILD, "Failed builds:")
 			for _, result := range results {
 				if result.Status == "failed" {
-					fmt.Fprintf(logFile, "- %s: %s\n", result.Service, result.Image)
+					logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("- %s: %s", result.Service, result.Image))
 				}
 			}
 		}
 		if summary.FailedPushes > 0 {
-			fmt.Fprintf(logFile, "\nFailed pushes:\n")
+			logger.Debug(logging.CATEGORY_BUILD, "Failed pushes:")
 			for _, result := range results {
 				if result.PushStatus == "failed" {
-					fmt.Fprintf(logFile, "- %s: %s\n", result.Service, result.Image)
+					logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("- %s: %s", result.Service, result.Image))
 				}
 			}
 		}
 	}
 
 	return results, summary
-}
-
-// serviceDisplayName returns a short display name from a BuildResult,
-// preferring ServiceName (YAML name) and falling back to ImageName or path segment.
-func serviceDisplayName(result BuildResult) string {
-	if result.ServiceName != "" {
-		return result.ServiceName
-	}
-	if result.ImageName != "" {
-		return result.ImageName
-	}
-	if idx := strings.LastIndex(result.Service, "/"); idx >= 0 {
-		return result.Service[idx+1:]
-	}
-	return result.Service
 }

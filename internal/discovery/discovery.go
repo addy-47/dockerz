@@ -13,6 +13,52 @@ import (
 
 var logger *logging.Logger
 
+var (
+	invalidCharsRegex    = regexp.MustCompile(`[^a-z0-9.-]`)
+	multipleHyphensRegex = regexp.MustCompile(`-+`)
+	startWithAlnumRegex  = regexp.MustCompile(`^[a-z0-9]`)
+	validImageNameRegex  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+	// Docker tag grammar: must not start with '-' or '.', so a tag can never
+	// be parsed as a CLI flag or a relative path.
+	validTagRegex = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+)
+
+// ValidateTag checks a Docker image tag. An empty tag is allowed: callers
+// apply a default later. The tag is used verbatim in docker argv, so this is a
+// trust boundary, not a style check.
+func ValidateTag(tag string) error {
+	if tag == "" {
+		return nil
+	}
+	if !validTagRegex.MatchString(tag) {
+		return fmt.Errorf("invalid tag %q: must match %s", tag, validTagRegex.String())
+	}
+	return nil
+}
+
+// containedPath checks that p stays inside root, which is resolved to an
+// absolute path. Relative names such as "services/api" are accepted; ".."
+// escapes and absolute paths outside root are rejected. The project working
+// directory is the root for service paths from YAML and input files.
+func containedPath(root, p string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("cannot resolve project root %s: %w", root, err)
+	}
+	absPath, err := filepath.Abs(p)
+	if err != nil {
+		return fmt.Errorf("cannot resolve path %s: %w", p, err)
+	}
+	rel, err := filepath.Rel(absRoot, absPath)
+	if err != nil {
+		return fmt.Errorf("path %s is not inside project root %s", p, absRoot)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %s escapes project root %s", p, absRoot)
+	}
+	return nil
+}
+
 // SetLogger sets the package-level logger for the discovery package
 func SetLogger(l *logging.Logger) {
 	logger = l
@@ -28,29 +74,52 @@ func NormalizeImageName(serviceName string) string {
 	name = strings.ReplaceAll(name, " ", "-")
 
 	// Remove any other invalid characters (keep only alphanumeric, hyphens, periods)
-	reg := regexp.MustCompile(`[^a-z0-9.-]`)
-	name = reg.ReplaceAllString(name, "-")
+	name = invalidCharsRegex.ReplaceAllString(name, "-")
 
 	// Remove multiple consecutive hyphens
-	reg = regexp.MustCompile(`-+`)
-	name = reg.ReplaceAllString(name, "-")
+	name = multipleHyphensRegex.ReplaceAllString(name, "-")
 
 	// Remove leading/trailing hyphens
 	name = strings.Trim(name, "-")
 
 	// Ensure it starts with alphanumeric
-	if name == "" || !regexp.MustCompile(`^[a-z0-9]`).MatchString(name) {
+	if name == "" || !startWithAlnumRegex.MatchString(name) {
 		name = "service-" + name
 	}
 
 	return name
 }
 
-// ValidateDockerfile checks if a Dockerfile exists in the service directory
-func ValidateDockerfile(servicePath string) error {
-	dockerfilePath := filepath.Join(servicePath, "Dockerfile")
-	if _, err := os.Stat(dockerfilePath); os.IsNotExist(err) {
-		return fmt.Errorf("no Dockerfile found in %s", servicePath)
+// DockerfilePath validates a service Dockerfile path and returns it relative
+// to the service directory. An empty dockerfile means the default "Dockerfile".
+// The path must stay inside the service directory: absolute paths and ".."
+// escapes are rejected.
+func DockerfilePath(servicePath, dockerfile string) (string, error) {
+	if dockerfile == "" {
+		dockerfile = "Dockerfile"
+	}
+	if filepath.IsAbs(dockerfile) {
+		return "", fmt.Errorf("dockerfile %q must be relative to service directory %s", dockerfile, servicePath)
+	}
+
+	clean := filepath.Clean(dockerfile)
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("dockerfile %q escapes service directory %s", dockerfile, servicePath)
+	}
+	return clean, nil
+}
+
+// ValidateDockerfile checks that the service Dockerfile exists and stays inside
+// the service directory. An empty dockerfile means "Dockerfile".
+func ValidateDockerfile(servicePath, dockerfile string) error {
+	rel, err := DockerfilePath(servicePath, dockerfile)
+	if err != nil {
+		return err
+	}
+
+	info, err := os.Stat(filepath.Join(servicePath, rel))
+	if err != nil || info.IsDir() {
+		return fmt.Errorf("no Dockerfile found at %s for service %s", rel, servicePath)
 	}
 	return nil
 }
@@ -58,11 +127,7 @@ func ValidateDockerfile(servicePath string) error {
 // ValidateImageName validates that the image name is Docker-compatible
 func ValidateImageName(imageName string) error {
 	// Docker image names must be lowercase, alphanumeric, with hyphens, underscores, or periods
-	matched, err := regexp.MatchString(`^[a-z0-9][a-z0-9._-]*$`, imageName)
-	if err != nil {
-		return fmt.Errorf("error validating image name: %w", err)
-	}
-	if !matched {
+	if !validImageNameRegex.MatchString(imageName) {
 		return fmt.Errorf("invalid image name '%s': must be lowercase and contain only alphanumeric, hyphens, underscores, or periods", imageName)
 	}
 	return nil
@@ -117,7 +182,12 @@ func discoverExplicitServices(cfg *config.Config, defaultTag string) ([]Discover
 			continue
 		}
 
-		if err := ValidateDockerfile(service.Name); err != nil {
+		if err := containedPath(".", service.Name); err != nil {
+			errors = append(errors, fmt.Errorf("service %q: %w", service.Name, err))
+			continue
+		}
+
+		if err := ValidateDockerfile(service.Name, service.Dockerfile); err != nil {
 			errors = append(errors, err)
 			continue
 		}
@@ -144,6 +214,7 @@ func discoverExplicitServices(cfg *config.Config, defaultTag string) ([]Discover
 			Name:      filepath.Base(service.Name),
 			ImageName: imageName,
 			Tag:       tag,
+			Spec:      service,
 		}
 		services = append(services, discovered)
 	}
@@ -278,8 +349,17 @@ func discoverFromInputFile(inputFilePath string, defaultTag string) ([]Discovere
 			logger.Debug(logging.CATEGORY_DISCOVERY, fmt.Sprintf("Processing service from input file: %s", serviceName))
 		}
 
+		// Input-file entries are untrusted: keep them inside the project root.
+		if err := containedPath(".", serviceName); err != nil {
+			if logger != nil {
+				logger.Warn(logging.CATEGORY_DISCOVERY, fmt.Sprintf("Service '%s' from input file is outside the project root: %v", serviceName, err))
+			}
+			errors = append(errors, fmt.Errorf("service %s from input file: %w", serviceName, err))
+			continue
+		}
+
 		// Validate that the service exists and has a Dockerfile
-		if err := ValidateDockerfile(serviceName); err != nil {
+		if err := ValidateDockerfile(serviceName, ""); err != nil {
 			if logger != nil {
 				logger.Warn(logging.CATEGORY_DISCOVERY, fmt.Sprintf("Service '%s' from input file is invalid: %v", serviceName, err))
 			}
@@ -431,6 +511,14 @@ func DiscoverServices(cfg *config.Config, defaultTag string, inputFilePath ...st
 			services, errors := autoDiscoverServices(defaultTag)
 			allServices = append(allServices, services...)
 			allErrors = append(allErrors, errors...)
+		}
+	}
+
+	// Tags come verbatim from YAML, the input file or the CLI and are placed in
+	// docker argv. Validate the effective tag once here, after defaulting.
+	for _, service := range allServices {
+		if err := ValidateTag(service.Tag); err != nil {
+			return nil, fmt.Errorf("service %q: %w", service.Path, err)
 		}
 	}
 

@@ -35,7 +35,7 @@ func (r *RegistryCache) SetLogger(logger *logging.Logger) {
 
 // Get retrieves a cache entry from registry cache
 func (r *RegistryCache) Get(serviceName string) (*CacheEntry, bool) {
-	cacheFile := filepath.Join(r.cacheDir, fmt.Sprintf("%s.json", serviceName))
+	cacheFile := filepath.Join(r.cacheDir, fmt.Sprintf("%s.json", cacheKey(serviceName)))
 
 	data, err := os.ReadFile(cacheFile)
 	if err != nil {
@@ -49,6 +49,15 @@ func (r *RegistryCache) Get(serviceName string) (*CacheEntry, bool) {
 	if err := json.Unmarshal(data, &entry); err != nil {
 		if r.logger != nil {
 			r.logger.Debug(logging.CATEGORY_CACHE, fmt.Sprintf("Cache miss for %s: invalid cache data", serviceName))
+		}
+		return nil, false
+	}
+
+	// cacheKey maps distinct names (a/b and a_b) to the same file. Only a
+	// matching entry is a hit; do not clear the other service's entry.
+	if entry.ServiceName != serviceName {
+		if r.logger != nil {
+			r.logger.Debug(logging.CATEGORY_CACHE, fmt.Sprintf("Cache miss for %s: key collision with %s", serviceName, entry.ServiceName))
 		}
 		return nil, false
 	}
@@ -70,7 +79,7 @@ func (r *RegistryCache) Get(serviceName string) (*CacheEntry, bool) {
 
 // Set stores a cache entry in registry cache
 func (r *RegistryCache) Set(entry *CacheEntry) error {
-	cacheFile := filepath.Join(r.cacheDir, fmt.Sprintf("%s.json", entry.ServiceName))
+	cacheFile := filepath.Join(r.cacheDir, fmt.Sprintf("%s.json", cacheKey(entry.ServiceName)))
 
 	data, err := json.MarshalIndent(entry, "", "  ")
 	if err != nil {
@@ -86,7 +95,7 @@ func (r *RegistryCache) Set(entry *CacheEntry) error {
 
 // Clear removes a cache entry
 func (r *RegistryCache) Clear(serviceName string) error {
-	cacheFile := filepath.Join(r.cacheDir, fmt.Sprintf("%s.json", serviceName))
+	cacheFile := filepath.Join(r.cacheDir, fmt.Sprintf("%s.json", cacheKey(serviceName)))
 	return os.Remove(cacheFile)
 }
 

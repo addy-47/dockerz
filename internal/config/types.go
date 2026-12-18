@@ -4,11 +4,25 @@ import (
 	"time"
 )
 
+// SecretSpec declares one BuildKit secret mount. Exactly one of Env or Src
+// must be set. Env names an environment variable; its value is never stored
+// here or printed. Src is a file path relative to the service directory.
+type SecretSpec struct {
+	ID  string `yaml:"id" mapstructure:"id"`
+	Env string `yaml:"env,omitempty" mapstructure:"env"`
+	Src string `yaml:"src,omitempty" mapstructure:"src"`
+}
+
 // Service represents a service configuration
 type Service struct {
-	Name      string `yaml:"name" mapstructure:"name"`
-	ImageName string `yaml:"image_name,omitempty" mapstructure:"image_name"`
-	Tag       string `yaml:"tag,omitempty" mapstructure:"tag"`
+	Name       string            `yaml:"name" mapstructure:"name"`
+	ImageName  string            `yaml:"image_name,omitempty" mapstructure:"image_name"`
+	Tag        string            `yaml:"tag,omitempty" mapstructure:"tag"`
+	Target     string            `yaml:"target,omitempty" mapstructure:"target"`
+	Platform   string            `yaml:"platform,omitempty" mapstructure:"platform"`
+	BuildArgs  map[string]string `yaml:"build_args,omitempty" mapstructure:"build_args"`
+	Dockerfile string            `yaml:"dockerfile,omitempty" mapstructure:"dockerfile"`
+	Secrets    []SecretSpec      `yaml:"secrets,omitempty" mapstructure:"secrets"`
 }
 
 // Config represents the main configuration structure
@@ -35,6 +49,10 @@ type Config struct {
 	GlobalTag    string `yaml:"global_tag,omitempty" mapstructure:"global_tag"`
 	MaxProcesses int    `yaml:"max_processes,omitempty" mapstructure:"max_processes"`
 
+	// Platform is the global target platform (e.g. "linux/amd64").
+	// Empty keeps Docker's host-native default.
+	Platform string `yaml:"platform,omitempty" mapstructure:"platform"`
+
 	// Resource-aware scheduling configuration
 	EnableResourceMonitoring bool      `yaml:"enable_resource_monitoring,omitempty" mapstructure:"enable_resource_monitoring"`
 	MaxCPUThreshold          float64   `yaml:"max_cpu_threshold,omitempty" mapstructure:"max_cpu_threshold"`
@@ -56,6 +74,10 @@ type Config struct {
 
 	// BuildKit configuration
 	EnableBuildKit bool `yaml:"enable_buildkit,omitempty" mapstructure:"enable_buildkit"`
+
+	// Secrets are BuildKit secrets shared by every service. Per-service
+	// secrets extend this list and override entries with the same ID.
+	Secrets []SecretSpec `yaml:"secrets,omitempty" mapstructure:"secrets"`
 
 	// Push configuration
 	PushConcurrency int    `yaml:"push_concurrency,omitempty" mapstructure:"push_concurrency"`

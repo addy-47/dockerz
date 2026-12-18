@@ -586,7 +586,7 @@ cd test-project
 
 **Command**:
 ```bash
-dockerz build --smart --git-track --cache
+dockerz build --smart --git-track --cache-type inline
 ```
 
 **Expected Built**: Services that are either git-changed OR not in cache
@@ -874,7 +874,7 @@ git commit -m "Update shared service"
 
 **Command**:
 ```bash
-dockerz build --smart --git-track --cache --force
+dockerz build --smart --git-track --cache-type inline --force
 ```
 
 **Expected Built**: All services (force overrides smart logic, cache applies)
@@ -893,7 +893,7 @@ git commit -m "Clean state with cache"
 
 **Command**:
 ```bash
-dockerz build --smart --git-track --cache
+dockerz build --smart --git-track --cache-type inline
 ```
 
 **Expected Built**: No services (no git changes, cache available)

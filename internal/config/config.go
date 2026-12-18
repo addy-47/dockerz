@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/spf13/viper"
+	"go.yaml.in/yaml/v3"
 )
 
 // defaultThresholds returns platform-aware resource monitoring thresholds.
@@ -82,52 +83,123 @@ func ValidateTxtFile(filePath string) error {
 	return nil
 }
 
-// LoadConfig loads configuration from file and environment variables
+// rawServicesBuildArgs holds only the YAML fields needed to recover
+// build_args keys after viper has lowercased them.
+type rawServicesBuildArgs struct {
+	Services []struct {
+		BuildArgs map[string]any `yaml:"build_args"`
+	} `yaml:"services"`
+}
+
+// restoreBuildArgCase replaces viper's lowercased build_args keys with the
+// original YAML keys. Service order matches between the two decodes.
+func restoreBuildArgCase(configPath string, cfg *Config) error {
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return err
+	}
+
+	var raw rawServicesBuildArgs
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	for i := range cfg.Services {
+		if i >= len(raw.Services) || len(raw.Services[i].BuildArgs) == 0 {
+			continue
+		}
+		args := make(map[string]string, len(raw.Services[i].BuildArgs))
+		for key, value := range raw.Services[i].BuildArgs {
+			if value == nil {
+				args[key] = ""
+				continue
+			}
+			args[key] = fmt.Sprint(value)
+		}
+		cfg.Services[i].BuildArgs = args
+	}
+	return nil
+}
+
+// normalizeServicesDir converts the services_dir value to []string before
+// decoding. The field is []string, but YAML may hold a comma-separated string
+// for backward compatibility.
+func normalizeServicesDir(v *viper.Viper) error {
+	raw := v.Get("services_dir")
+	if raw == nil {
+		return nil
+	}
+
+	switch value := raw.(type) {
+	case string:
+		if value == "" {
+			return nil
+		}
+		dirs := strings.Split(value, ",")
+		for i, dir := range dirs {
+			dirs[i] = strings.TrimSpace(dir)
+		}
+		v.Set("services_dir", dirs)
+	case []string:
+		v.Set("services_dir", value)
+	case []any:
+		dirs := make([]string, len(value))
+		for i, item := range value {
+			str, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("services_dir[%d] must be a string, got %T (%v)", i, item, item)
+			}
+			dirs[i] = str
+		}
+		v.Set("services_dir", dirs)
+	default:
+		return fmt.Errorf("services_dir must be a string or a list of strings, got %T", raw)
+	}
+	return nil
+}
+
+// LoadConfig loads configuration from the given YAML file.
 func LoadConfig(configPath string) (*Config, error) {
 	// Validate that the config file exists
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		return nil, fmt.Errorf("config file %s does not exist", configPath)
 	}
 
-	// Set up viper
-	viper.SetConfigFile(configPath)
-	viper.SetConfigType("yaml")
+	// A fresh instance per call: no state leaks between loads.
+	v := viper.New()
+	v.SetConfigFile(configPath)
+	v.SetConfigType("yaml")
 
 	// Environment variables not supported - use CLI flags instead
 
 	// Read config file
-	if err := viper.ReadInConfig(); err != nil {
+	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("failed to parse config file %s: %w", configPath, err)
 	}
 
-	var config Config
-	if err := viper.Unmarshal(&config); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
+	if err := normalizeServicesDir(v); err != nil {
+		return nil, fmt.Errorf("invalid services_dir in %s: %w", configPath, err)
 	}
 
-	// Handle backward compatibility for services_dir (can be string or []string)
-	if servicesDirRaw := viper.Get("services_dir"); servicesDirRaw != nil {
-		switch v := servicesDirRaw.(type) {
-		case string:
-			// Handle comma-separated string or single directory
-			if v != "" {
-				// Split by comma and trim spaces
-				dirs := strings.Split(v, ",")
-				for i, dir := range dirs {
-					dirs[i] = strings.TrimSpace(dir)
-				}
-				config.ServicesDir = dirs
-			}
-		case []interface{}:
-			// Already a slice, convert to []string
-			dirs := make([]string, len(v))
-			for i, item := range v {
-				if str, ok := item.(string); ok {
-					dirs[i] = str
-				}
-			}
-			config.ServicesDir = dirs
-		}
+	// BuildKit is on by default. A viper default keeps an explicit
+	// `enable_buildkit: false` intact because file values win.
+	v.SetDefault("enable_buildkit", true)
+
+	// Git tracking looks 2 commits back by default. A viper default keeps an
+	// explicit `git_track_depth: 0` (full history) intact because file values win.
+	v.SetDefault("git_track_depth", 2)
+
+	var config Config
+	if err := v.UnmarshalExact(&config); err != nil {
+		return nil, fmt.Errorf("failed to parse config file %s: %w\n"+
+			"An unknown key or wrong value type is often a typo. "+
+			"Run 'dockerz init' to generate a sample config with every valid key.", configPath, err)
+	}
+
+	// viper lowercases all map keys. Build-arg names are environment variable
+	// names and are case-sensitive, so recover the original keys from YAML.
+	if err := restoreBuildArgCase(configPath, &config); err != nil {
+		return nil, fmt.Errorf("failed to read build_args: %w", err)
 	}
 
 	// No environment variable overrides for use_gar and push_to_gar - use CLI flags instead
@@ -147,11 +219,6 @@ func LoadConfig(configPath string) (*Config, error) {
 	}
 	if config.MaxDiskThreshold == 0 {
 		config.MaxDiskThreshold = diskDef
-	}
-
-	// Set default for BuildKit (enabled by default for better performance)
-	if !config.EnableBuildKit {
-		config.EnableBuildKit = true
 	}
 
 	// Set default for push concurrency
@@ -200,21 +267,7 @@ func LoadConfig(configPath string) (*Config, error) {
 	}
 
 	// Validate registry_url if set (basic format check)
-	if config.RegistryURL != "" {
-		if strings.Contains(config.RegistryURL, " ") {
-			return nil, fmt.Errorf("registry_url must not contain spaces")
-		}
-	}
-
-	// Validate cache type
-	if config.CacheType != "" {
-		switch config.CacheType {
-		case "none", "inline", "registry":
-			// Valid
-		default:
-			return nil, fmt.Errorf("invalid cache_type '%s': must be one of: none, inline, registry", config.CacheType)
-		}
-	}
+	// (full host/path validation lives in Validate, which also sees CLI overrides)
 
 	// Validate changed services file paths
 	if err := ValidateTxtFile(config.InputChangedServices); err != nil {
@@ -224,7 +277,36 @@ func LoadConfig(configPath string) (*Config, error) {
 		return nil, fmt.Errorf("invalid output_changed_services: %w", err)
 	}
 
+	// Validate secret declarations (structure only; src paths are checked
+	// against each service directory before the build).
+	if err := config.ValidateSecretConfig(); err != nil {
+		return nil, err
+	}
+	// Secrets cannot be passed to the traditional docker build path, so an
+	// explicit enable_buildkit: false with secrets is rejected at load time.
+	// cache_type fallback is checked later, after CLI overrides.
+	if config.HasSecrets() && !config.EnableBuildKit {
+		return nil, fmt.Errorf("secrets are configured but BuildKit is disabled (enable_buildkit: false); enable BuildKit or remove the secrets")
+	}
+
+	if err := Validate(&config); err != nil {
+		return nil, err
+	}
+
 	return &config, nil
+}
+
+// ResolvePlatform returns the target platform for one service.
+// Precedence: CLI flag > per-service platform > global platform > "".
+// An empty result means Docker keeps its host-native default.
+func ResolvePlatform(cli string, cliChanged bool, service, global string) string {
+	if cliChanged && cli != "" {
+		return cli
+	}
+	if service != "" {
+		return service
+	}
+	return global
 }
 
 // SaveSampleConfig creates a sample build.yaml file if it doesn't already exist
@@ -275,6 +357,10 @@ global_tag: latest
 # Override with --max-processes flag
 max_processes: 4
 
+# Target platform for all builds, e.g. linux/amd64 (empty = host-native default)
+# Per-service platform overrides this; --platform overrides both
+platform:
+
 # Maximum number of concurrent image pushes to registry
 # Override with --push-concurrency flag
 push_concurrency: 2
@@ -283,6 +369,23 @@ push_concurrency: 2
 # 'inline' embeds cache in the image, 'registry' pushes cache to registry
 # Override with --cache-type flag
 cache_type: inline
+
+# BuildKit is enabled by default. Set to false only to force old docker build.
+# BuildKit secrets (below) require it to be true.
+# enable_buildkit: true
+
+# ===== BUILDKIT SECRETS =====
+# NEVER put secret values in build.yaml. Declare only the id and the source:
+#   env: name of an environment variable (value is read at build time)
+#   src: file path relative to the service directory (must stay inside it)
+# Secrets require BuildKit: enable_buildkit: true and cache_type not 'none'.
+# Per-service secrets extend this list; the same id overrides the global one.
+# Example Dockerfile: RUN --mount=type=secret,id=npm_token ...
+# secrets:
+#   - id: npm_token
+#     env: NPM_TOKEN
+#   - id: gcp_access_token
+#     env: GCP_ACCESS_TOKEN
 
 # Whether to push built images to the configured registry after building
 # Only effective when registry_url is set
@@ -310,8 +413,7 @@ git_track: false
 # Can be set with --depth <number>
 git_track_depth: 2
 
-# Enable build caching to speed up rebuilds of unchanged services
-# Use --cache flag to enable
+# Deprecated: prefer git_track for change detection and cache_type for BuildKit caching
 cache: false
 
 # Force rebuild all services regardless of smart features
@@ -361,6 +463,14 @@ services:
   # - name: services/api
   #   image_name: my-api-service    # Optional custom image name
   #   tag: v1.0.0                   # Optional service-specific tag
+  #   target: production            # Optional multi-stage build target
+  #   platform: linux/amd64         # Optional target platform (overrides global)
+  #   dockerfile: docker/Dockerfile.prod  # Optional custom Dockerfile
+  #   build_args:                   # Optional --build-arg values
+  #     VITE_MODE: production
+  #   secrets:                      # Optional BuildKit secrets for this service
+  #     - id: npm_token
+  #       src: secrets/.npmrc       # Path relative to the service directory
 
   # - name: services/web-frontend
   #   image_name: my-web-app        # Optional custom image name
@@ -377,7 +487,7 @@ services:
 #   dockerz build --registry-url 123456.dkr.ecr.us-east-1.amazonaws.com/my-repo --push-to-registry
 #
 # Smart build with git tracking (CI/CD):
-#   dockerz build --smart --git-track --cache --output-changed-services changed.txt
+#   dockerz build --smart --git-track --output-changed-services changed.txt
 #
 # Build specific services only:
 #   dockerz build --services-dir=backend,frontend

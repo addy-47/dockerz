@@ -13,9 +13,10 @@ type ProgressCallback func(serviceName, line string)
 // BuildTask represents a single build task
 type BuildTask struct {
 	ServicePath  string
-	ServiceName  string           // YAML name field (used for display identification)
-	ImageName    string           // Docker image name (may differ from ServiceName)
+	ServiceName  string // YAML name field (used for display identification)
+	ImageName    string // Docker image name (may differ from ServiceName)
 	Tag          string
+	Spec         config.Service // per-service YAML settings (zero value = none)
 	Config       *config.Config
 	CurrentHash  string
 	ChangedFiles []string

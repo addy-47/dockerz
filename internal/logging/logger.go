@@ -46,15 +46,18 @@ type Logger struct {
 	logFile       io.WriteCloser
 	mu            sync.RWMutex
 	enabled       map[Category]bool
-	minLevel      Level
+	consoleLevel  Level
+	fileLevel     Level
 }
 
-// NewLogger creates a new logger with both console and file output
+// NewLogger creates a new logger with both console and file output.
+// The console shows INFO and above; the file keeps DEBUG and above.
 func NewLogger(logFilePath string) (*Logger, error) {
 	logger := &Logger{
 		consoleLogger: log.New(os.Stdout, "", 0),
 		enabled:       make(map[Category]bool),
-		minLevel:      INFO,
+		consoleLevel:  INFO,
+		fileLevel:     DEBUG,
 	}
 
 	// Enable all categories by default
@@ -72,7 +75,7 @@ func NewLogger(logFilePath string) (*Logger, error) {
 			return nil, fmt.Errorf("failed to create log directory: %w", err)
 		}
 
-		file, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+		file, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err != nil {
 			return nil, fmt.Errorf("failed to open log file: %w", err)
 		}
@@ -98,11 +101,35 @@ func (l *Logger) DisableCategory(category Category) {
 	l.enabled[category] = false
 }
 
-// SetMinLevel sets the minimum logging level
+// SetMinLevel sets the minimum level for console output.
+// File output is gated separately by SetFileMinLevel (default DEBUG).
 func (l *Logger) SetMinLevel(level Level) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.minLevel = level
+	l.consoleLevel = level
+}
+
+// SetFileMinLevel sets the minimum level for file output (default DEBUG).
+func (l *Logger) SetFileMinLevel(level Level) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.fileLevel = level
+}
+
+// Enabled reports whether a message in category at level could be written to
+// the console or the file. Use it to skip expensive formatting on hot paths
+// before calling Debug or Info. It is conservative: true only means a sink
+// might accept the message, and it is false only when both sinks would drop it.
+func (l *Logger) Enabled(category Category, level Level) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if !l.enabled[category] {
+		return false
+	}
+	if level >= l.consoleLevel {
+		return true
+	}
+	return l.fileLogger != nil && level >= l.fileLevel
 }
 
 // formatFileMessage formats a log message for file output: [HH:MM:SS] LEVEL: CATEGORY: message
@@ -140,27 +167,32 @@ func (l *Logger) levelToString(level Level) string {
 	}
 }
 
-// shouldLog checks if the message should be logged based on level and category
-func (l *Logger) shouldLog(level Level, category Category) bool {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return l.enabled[category] && level >= l.minLevel
-}
-
-// log writes to both console and file with appropriate formatting
+// log writes to console and file, each gated by its own level.
 func (l *Logger) log(level Level, category Category, message string) {
-	if !l.shouldLog(level, category) {
+	l.mu.RLock()
+	categoryEnabled := l.enabled[category]
+	console := categoryEnabled && level >= l.consoleLevel
+	file := categoryEnabled && l.fileLogger != nil && level >= l.fileLevel
+	// Copy the logger pointers while the lock is held: MuteConsole and
+	// UnmuteConsole replace consoleLogger under the write lock.
+	consoleLogger := l.consoleLogger
+	fileLogger := l.fileLogger
+	l.mu.RUnlock()
+
+	if !console && !file {
 		return
 	}
 
 	// Console: clean Docker Compose style
-	consoleMsg := l.formatConsoleMessage(level, category, message)
-	l.consoleLogger.Println(consoleMsg)
+	if console && consoleLogger != nil {
+		consoleMsg := l.formatConsoleMessage(level, category, message)
+		consoleLogger.Println(consoleMsg)
+	}
 
 	// File: full structured format
-	if l.fileLogger != nil {
+	if file && fileLogger != nil {
 		fileMsg := l.formatFileMessage(level, category, message)
-		l.fileLogger.Println(fileMsg)
+		fileLogger.Println(fileMsg)
 	}
 }
 

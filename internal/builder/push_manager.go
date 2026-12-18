@@ -1,7 +1,6 @@
 package builder
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -24,6 +23,9 @@ type PushManager struct {
 	pushQueue     chan PushTask
 	wg            sync.WaitGroup
 	logger        *logging.Logger
+	// liveDisplay is true when the in-place ANSI display owns the terminal.
+	// Push output must then stay off stdout/stderr to keep the display intact.
+	liveDisplay bool
 }
 
 // PushTask represents a single push operation
@@ -81,11 +83,7 @@ func (pm *PushManager) worker(workerID int) {
 	defer pm.wg.Done()
 
 	for task := range pm.pushQueue {
-		pm.semaphore <- struct{}{} // Acquire semaphore
-
 		result := pm.pushWithRetry(task)
-
-		<-pm.semaphore // Release semaphore
 
 		// Send result back
 		if task.ResultChan != nil {
@@ -106,12 +104,36 @@ func (pm *PushManager) pushWithRetry(task PushTask) PushResult {
 
 		pushCmd := exec.Command("docker", "push", task.ImageName)
 
-		// Capture push output: tee to terminal AND buffer (for build.log on failure)
-		var pushBuf bytes.Buffer
-		pushCmd.Stdout = io.MultiWriter(os.Stdout, &pushBuf)
-		pushCmd.Stderr = io.MultiWriter(os.Stderr, &pushBuf)
+		// Capture push output into the buffer (for build.log on failure).
+		// Tee to the terminal only when no live display is active: the display
+		// writes ANSI cursor save/restore to stderr, so raw push lines would
+		// corrupt it. In display mode the captured output goes to the logger.
+		var pushBuf tailBuffer
+		if pm.liveDisplay {
+			pushCmd.Stdout = &pushBuf
+			pushCmd.Stderr = &pushBuf
+		} else {
+			pushCmd.Stdout = io.MultiWriter(os.Stdout, &pushBuf)
+			pushCmd.Stderr = io.MultiWriter(os.Stderr, &pushBuf)
+		}
 
-		if err := pushCmd.Run(); err != nil {
+		// Hold the semaphore only around the actual push attempt, not during
+		// retry sleep. Acquire/release pair per attempt: release is unconditional
+		// immediately after Run(), before any return/continue below. Capacity
+		// equals the worker count today, so it bounds nothing extra; the pairing
+		// stays correct if workers and capacity are ever decoupled.
+		pm.semaphore <- struct{}{}
+		err := pushCmd.Run()
+		<-pm.semaphore
+
+		// In display mode the raw output was withheld from the terminal, so
+		// keep it in build.log instead of losing it. Debug is file-only on the
+		// console (INFO minimum), so it cannot disturb the display either.
+		if pm.liveDisplay && pushBuf.Len() > 0 && logger != nil {
+			logger.Debug(logging.CATEGORY_BUILD, fmt.Sprintf("Push output for %s: %s", task.ImageName, strings.TrimSpace(pushBuf.String())))
+		}
+
+		if err != nil {
 			result.Status = "failed"
 			// Capture actual Docker stderr/stdout output (not just Go exit error)
 			if pushBuf.Len() > 0 {

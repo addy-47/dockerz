@@ -37,7 +37,7 @@ func (f *FileCache) SetLogger(logger *logging.Logger) {
 // Get retrieves a cache entry from file cache
 func (f *FileCache) Get(serviceName string) (*CacheEntry, bool) {
 	// Check file-based cache
-	cacheFile := filepath.Join(f.cacheDir, fmt.Sprintf("%s.json", serviceName))
+	cacheFile := filepath.Join(f.cacheDir, fmt.Sprintf("%s.json", cacheKey(serviceName)))
 
 	data, err := os.ReadFile(cacheFile)
 	if err != nil {
@@ -51,6 +51,15 @@ func (f *FileCache) Get(serviceName string) (*CacheEntry, bool) {
 	if err := json.Unmarshal(data, &entry); err != nil {
 		if f.logger != nil {
 			f.logger.Debug(logging.CATEGORY_CACHE, fmt.Sprintf("Cache miss for %s: invalid cache data", serviceName))
+		}
+		return nil, false
+	}
+
+	// cacheKey maps distinct names (a/b and a_b) to the same file. Only a
+	// matching entry is a hit; do not clear the other service's entry.
+	if entry.ServiceName != serviceName {
+		if f.logger != nil {
+			f.logger.Debug(logging.CATEGORY_CACHE, fmt.Sprintf("Cache miss for %s: key collision with %s", serviceName, entry.ServiceName))
 		}
 		return nil, false
 	}
@@ -72,7 +81,7 @@ func (f *FileCache) Get(serviceName string) (*CacheEntry, bool) {
 
 // Set stores a cache entry in file cache
 func (f *FileCache) Set(entry *CacheEntry) error {
-	cacheFile := filepath.Join(f.cacheDir, fmt.Sprintf("%s.json", entry.ServiceName))
+	cacheFile := filepath.Join(f.cacheDir, fmt.Sprintf("%s.json", cacheKey(entry.ServiceName)))
 
 	data, err := json.MarshalIndent(entry, "", "  ")
 	if err != nil {
@@ -88,7 +97,7 @@ func (f *FileCache) Set(entry *CacheEntry) error {
 
 // Clear removes a cache entry
 func (f *FileCache) Clear(serviceName string) error {
-	cacheFile := filepath.Join(f.cacheDir, fmt.Sprintf("%s.json", serviceName))
+	cacheFile := filepath.Join(f.cacheDir, fmt.Sprintf("%s.json", cacheKey(serviceName)))
 	return os.Remove(cacheFile)
 }
 

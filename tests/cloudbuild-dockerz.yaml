@@ -81,7 +81,7 @@ steps:
         dockerz build \
           --smart \
           --git-track \
-          --cache \
+          --cache-type inline \
           --use-gar \
           --push-to-gar \
           --project=${_PROJECT_ID} \

@@ -11,8 +11,8 @@ import (
 const (
 	tickInterval = 250 * time.Millisecond // ticker rate
 	elapsedSec   = 1 * time.Second        // min interval between elapsed-only redraws
-	nameWidth    = 26                      // width for service name column
-	contentWidth = 45                      // width for content/status column
+	nameWidth    = 26                     // width for service name column
+	contentWidth = 45                     // width for content/status column
 )
 
 // Display manages a live status display for a set of parallel Docker builds.
@@ -54,7 +54,7 @@ func New(w io.Writer, isTTY bool) *Display {
 
 // Start initializes the display with the list of service names.
 // It prints the initial state and, in TTY mode, begins a periodic refresh loop.
-func (d *Display) Start(services []string, maxParallel int, headerText string) {
+func (d *Display) Start(services []ServiceRef, maxParallel int, headerText string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
@@ -65,9 +65,10 @@ func (d *Display) Start(services []string, maxParallel int, headerText string) {
 	d.headerText = headerText
 	d.startTime = time.Now()
 	d.services = make([]*ServiceStatus, len(services))
-	for i, name := range services {
+	for i, ref := range services {
 		d.services[i] = &ServiceStatus{
-			Name:  name,
+			ID:    ref.ID,
+			Name:  ref.Name,
 			State: StateQueued,
 		}
 	}
@@ -83,7 +84,7 @@ func (d *Display) Start(services []string, maxParallel int, headerText string) {
 		// Non-TTY: print header, then wait for events
 		fmt.Fprintf(d.writer, "%s\n", headerText)
 		for _, s := range d.services {
-			fmt.Fprintf(d.writer, "  · %s  queued\n", truncateLeft(s.Name, 24))
+			fmt.Fprintf(d.writer, "  · %s  queued\n", s.Name)
 		}
 	}
 }
@@ -122,12 +123,12 @@ func (d *Display) refresh() {
 // Update is called when a service's Docker build emits a new --progress=plain
 // line. It sets the service state to Building (if queued) and records the
 // latest Docker output line.
-func (d *Display) Update(name, dockerLine string) {
+func (d *Display) Update(id, dockerLine string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	for _, s := range d.services {
-		if s.Name != name {
+		if s.ID != id {
 			continue
 		}
 		if s.State == StateQueued {
@@ -154,12 +155,12 @@ func (d *Display) Update(name, dockerLine string) {
 }
 
 // ServiceStarted marks a service as building.
-func (d *Display) ServiceStarted(name string) {
+func (d *Display) ServiceStarted(id string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	for _, s := range d.services {
-		if s.Name == name && s.State == StateQueued {
+		if s.ID == id && s.State == StateQueued {
 			s.State = StateBuilding
 			s.Elapsed = 0
 			d.dirty = true
@@ -169,12 +170,12 @@ func (d *Display) ServiceStarted(name string) {
 }
 
 // ServicePushStarted marks a service as pushing.
-func (d *Display) ServicePushStarted(name string) {
+func (d *Display) ServicePushStarted(id string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	for _, s := range d.services {
-		if s.Name == name {
+		if s.ID == id {
 			s.State = StatePushing
 			s.DockerLine = "pushing image..."
 			s.Elapsed = 0
@@ -185,18 +186,20 @@ func (d *Display) ServicePushStarted(name string) {
 }
 
 // ServiceDone marks a service as successfully completed.
-func (d *Display) ServiceDone(name, image string, buildTime, pushTime time.Duration) {
+func (d *Display) ServiceDone(id, image string, buildTime, pushTime time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	name := id // summary display name; replaced by the registered Name on match
 	for _, s := range d.services {
-		if s.Name == name {
+		if s.ID == id {
 			s.State = StateDone
 			s.DockerLine = ""
 			s.BuildTime = buildTime
 			s.PushTime = pushTime
 			s.Image = image
 			d.dirty = true
+			name = s.Name
 			break
 		}
 	}
@@ -207,16 +210,18 @@ func (d *Display) ServiceDone(name, image string, buildTime, pushTime time.Durat
 }
 
 // ServiceFailed marks a service as failed.
-func (d *Display) ServiceFailed(name string, errMsg string) {
+func (d *Display) ServiceFailed(id string, errMsg string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	name := id // summary display name; replaced by the registered Name on match
 	for _, s := range d.services {
-		if s.Name == name {
+		if s.ID == id {
 			s.State = StateFailed
 			s.DockerLine = ""
 			s.Error = errMsg
 			d.dirty = true
+			name = s.Name
 			break
 		}
 	}
@@ -317,8 +322,9 @@ func (d *Display) draw() {
 	fmt.Fprintf(d.writer, "%s\n", d.headerText)
 
 	// Service lines
+	nameWidth := d.nameColumnWidth()
 	for _, s := range d.services {
-		line := formatServiceLine(s)
+		line := formatServiceLine(s, nameWidth)
 		fmt.Fprintf(d.writer, "%s\n", line)
 	}
 
@@ -326,10 +332,22 @@ func (d *Display) draw() {
 	fmt.Fprint(d.writer, "\n")
 }
 
+// nameColumnWidth returns the service-name column width: the longest name,
+// never less than nameWidth, so short names still align.
+func (d *Display) nameColumnWidth() int {
+	w := nameWidth
+	for _, s := range d.services {
+		if len(s.Name) > w {
+			w = len(s.Name)
+		}
+	}
+	return w
+}
+
 // formatServiceLine builds a single display line for a service.
-func formatServiceLine(s *ServiceStatus) string {
+func formatServiceLine(s *ServiceStatus, nameW int) string {
 	icon := s.State.StatusIcon()
-	name := truncateRight(s.Name, nameWidth)
+	name := s.Name
 
 	var content string
 	switch s.State {
@@ -372,7 +390,7 @@ func formatServiceLine(s *ServiceStatus) string {
 		elapsed = "        "
 	}
 
-	return fmt.Sprintf("%s %-*s  %-*s  %s", icon, nameWidth, name, contentWidth, content, elapsed)
+	return fmt.Sprintf("%s %-*s  %-*s  %s", icon, nameW, name, contentWidth, content, elapsed)
 }
 
 // formatElapsed formats a duration as a compact string like "12s" or "1m05s".
@@ -398,14 +416,6 @@ func truncateRight(s string, maxLen int) string {
 	return s[:maxLen-1] + "…"
 }
 
-// truncateLeft truncates a string to maxLen, keeping the rightmost part.
-func truncateLeft(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return "…" + s[len(s)-maxLen+1:]
-}
-
 // printSummary prints the final build summary to the writer.
 func (d *Display) printSummary() {
 	duration := time.Since(d.startTime)
@@ -428,6 +438,15 @@ func (d *Display) printSummary() {
 	fmt.Fprintln(d.writer, "  Build Summary")
 	fmt.Fprintln(d.writer, dashes(60))
 
+	nameW, imgW := nameWidth, 0
+	for _, r := range d.results {
+		if len(r.Name) > nameW {
+			nameW = len(r.Name)
+		}
+		if len(r.Image) > imgW {
+			imgW = len(r.Image)
+		}
+	}
 	for _, r := range d.results {
 		var icon string
 		timeStr := fmt.Sprintf("%.1fs", r.BuildTime.Seconds())
@@ -443,8 +462,7 @@ func (d *Display) printSummary() {
 		default:
 			icon = "✗"
 		}
-		img := truncateRight(r.Image, 40)
-		fmt.Fprintf(d.writer, "  %s %-*s  %-40s  %s\n", icon, nameWidth, r.Name, img, timeStr)
+		fmt.Fprintf(d.writer, "  %s %-*s  %-*s  %s\n", icon, nameW, r.Name, imgW, r.Image, timeStr)
 	}
 
 	fmt.Fprintln(d.writer, dashes(60))

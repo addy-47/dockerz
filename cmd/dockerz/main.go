@@ -10,6 +10,7 @@ import (
 
 	"github.com/addy-47/dockerz/internal/builder"
 	"github.com/addy-47/dockerz/internal/cache"
+	"github.com/addy-47/dockerz/internal/cliutil"
 	"github.com/addy-47/dockerz/internal/config"
 	"github.com/addy-47/dockerz/internal/discovery"
 	"github.com/addy-47/dockerz/internal/display"
@@ -36,6 +37,8 @@ var (
 	globalTag             string
 	inputChangedServices  string
 	outputChangedServices string
+	serviceFilter         []string
+	onlyFilter            []string
 	useGAR                bool
 	pushToGAR             bool
 	pushToRegistry        bool
@@ -46,35 +49,41 @@ var (
 	cacheType             string
 	gitCacheTTL           string
 	cacheTTL              string
+	platform              string
 )
 
-// PrintDockerzBanner prints the ASCII art banner with vibrant colors
+// PrintDockerzBanner prints the block-style ASCII art banner.
+// The art is readable without color; colors only add a gradient.
 func PrintDockerzBanner() {
-	// Define premium color palette
-	magenta := color.New(color.FgHiMagenta).Add(color.Bold)
-	cyan := color.New(color.FgHiCyan).Add(color.Bold)
-	green := color.New(color.FgHiGreen).Add(color.Bold)
-	white := color.New(color.FgHiWhite)
-	yellow := color.New(color.FgHiYellow)
+	// Mid-tone bold colors stay legible on both dark and light terminals.
+	rowColors := []color.Attribute{
+		color.FgCyan, color.FgCyan, color.FgBlue,
+		color.FgBlue, color.FgMagenta, color.FgMagenta,
+	}
+	art := []string{
+		`██████╗   ██████╗   ██████╗ ██╗  ██╗ ███████╗ ██████╗  ███████╗`,
+		`██╔══██╗ ██╔═══██╗ ██╔════╝ ██║ ██╔╝ ██╔════╝ ██╔══██╗ ╚══███╔╝`,
+		`██║  ██║ ██║   ██║ ██║      █████╔╝  █████╗   ██████╔╝   ███╔╝ `,
+		`██║  ██║ ██║   ██║ ██║      ██╔═██╗  ██╔══╝   ██╔══██╗  ███╔╝  `,
+		`██████╔╝ ╚██████╔╝ ╚██████╗ ██║  ██╗ ███████╗ ██║  ██║ ███████╗`,
+		`╚═════╝   ╚═════╝   ╚═════╝ ╚═╝  ╚═╝ ╚══════╝ ╚═╝  ╚═╝ ╚══════╝`,
+	}
 
-	// ASCII art for "dockerz" with a color gradient feel
 	fmt.Println()
-	magenta.Println(`     _            _                    `)
-	magenta.Println(`  __| | ___   ___| | _____ _ __ ____  `)
-	cyan.Println(` / _' |/ _ \ / __| |/ / _ \ '__|_  /  `)
-	cyan.Println(`| (_| | (_) | (__|   <  __/ |   / /   `)
-	green.Println(` \__,_|\___/ \___|_|\_\___|_|  /___|  `)
+	for i, line := range art {
+		color.New(rowColors[i], color.Bold).Println(line)
+	}
 	fmt.Println()
 
-	white.Printf(" %s ", color.New(color.BgHiMagenta, color.FgHiWhite).Sprint(" v3.2.2 "))
-	yellow.Println(" The ultimate Docker companion for smart, parallel builds")
+	color.New(color.BgMagenta, color.FgWhite).Printf(" v3.3.0 ")
+	fmt.Println(" The ultimate Docker companion for smart, parallel builds")
 	fmt.Println()
 }
 
 var rootCmd = &cobra.Command{
 	Use:   "dockerz",
 	Short: "🚀 Dockerz - Supercharge your Docker builds with smart orchestration",
-	Long: `Dockerz (v3.2.2) is a high-performance Docker orchestration tool designed for monorepos and complex CI/CD pipelines.
+	Long: `Dockerz (v3.3.0) is a high-performance Docker orchestration tool designed for monorepos and complex CI/CD pipelines.
 
 It intelligently analyzes your repository using Git tracking, skips unchanged services, 
 and leverages multi-level caching to reduce build times by up to 90%.
@@ -85,7 +94,7 @@ Quick Start:
   3. Build:       dockerz build --smart`,
 	Run: func(cmd *cobra.Command, args []string) {
 		if version {
-			fmt.Println("dockerz version 3.2.2")
+			fmt.Println("dockerz version 3.3.0")
 			return
 		}
 		PrintDockerzBanner()
@@ -157,6 +166,16 @@ Examples:
 					fmt.Printf(" (tag: %s)", svc.Tag)
 				}
 				fmt.Println()
+			}
+			for _, svc := range cfg.Services {
+				if svc.Dockerfile == "" {
+					continue
+				}
+				if err := discovery.ValidateDockerfile(svc.Name, svc.Dockerfile); err != nil {
+					fmt.Printf("❌ Service %s: %v\n", svc.Name, err)
+					os.Exit(1)
+				}
+				fmt.Printf("   - %s dockerfile: %s\n", svc.Name, svc.Dockerfile)
 			}
 		}
 
@@ -275,28 +294,33 @@ Examples:
 		}
 		logger.Info(logging.CATEGORY_CONFIG, fmt.Sprintf("Loaded config from %s", configPath))
 
-		// Validate registry authentication if a registry is configured
-		if cfg.RegistryURL != "" {
+		// Validate registry authentication if a registry is configured.
+		// Skipped for dry-run: nothing is built or pushed, so auth is unused.
+		if cfg.RegistryURL != "" && !dryRun {
 			if err := builder.CheckRegistryAuth(cfg); err != nil {
 				fmt.Fprintf(os.Stderr, "Error: Registry authentication failed: %v\n", err)
 				os.Exit(1)
 			}
 		}
 
-		// Get default tag (short Git commit ID) if global_tag is not specified
-		// Check if global tag was explicitly provided via CLI flag
-		var defaultTag string
+		// Apply the CLI global tag before choosing the default, so tag
+		// validation and image refs see it.
 		if cmd.Flags().Changed("global-tag") {
+			cfg.GlobalTag = globalTag
+		}
+		// Get default tag (short Git commit ID) if global_tag is not specified.
+		var defaultTag string
+		if cfg.GlobalTag != "" {
 			defaultTag = cfg.GlobalTag
-		} else if cfg.GlobalTag == "" {
-			defaultTag = builder.GetGitCommitID()
 		} else {
-			defaultTag = cfg.GlobalTag
+			defaultTag = builder.GetGitCommitID()
 		}
 
 		// Override config with CLI flags if provided
 		if cmd.Flags().Changed("git-track") {
 			cfg.GitTrack = gitTrack
+		}
+		if cmd.Flags().Changed("depth") {
 			cfg.GitTrackDepth = depth
 		}
 		if cmd.Flags().Changed("cache") {
@@ -335,8 +359,23 @@ Examples:
 		if cmd.Flags().Changed("push-concurrency") {
 			cfg.PushConcurrency = pushConcurrency
 		}
+		if cmd.Flags().Changed("max-processes") {
+			cfg.MaxProcesses = maxProcesses
+		}
 		if cmd.Flags().Changed("cache-type") {
 			cfg.CacheType = cacheType
+		}
+		// Re-validate effective values: LoadConfig ran before the CLI overrides.
+		if err := config.Validate(cfg); err != nil {
+			logger.Error(logging.CATEGORY_CONFIG, err.Error())
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		// Validate accepts 0 as "use the default", so normalize after it. The
+		// CLI override runs after LoadConfig's own 0 -> 4 default, so without
+		// this --max-processes 0 would start zero build workers.
+		if cfg.MaxProcesses == 0 {
+			cfg.MaxProcesses = 4
 		}
 		if servicesDir != "" {
 			// Parse comma-separated services directories
@@ -345,6 +384,30 @@ Examples:
 				dirs[i] = strings.TrimSpace(dir)
 			}
 			cfg.ServicesDir = dirs
+		}
+
+		// Resolve the git cache TTL once. The CLI flag wins over YAML, and an
+		// invalid CLI value is rejected even when smart orchestration is off.
+		if cmd.Flags().Changed("git-cache-ttl") {
+			ttl, err := time.ParseDuration(gitCacheTTL)
+			if err != nil {
+				logger.Error(logging.CATEGORY_CONFIG, fmt.Sprintf("Invalid --git-cache-ttl: %v", err))
+				fmt.Fprintf(os.Stderr, "Error: invalid --git-cache-ttl %q: %v\n", gitCacheTTL, err)
+				os.Exit(1)
+			}
+			if ttl < 0 {
+				logger.Error(logging.CATEGORY_CONFIG, fmt.Sprintf("Invalid --git-cache-ttl: %s", gitCacheTTL))
+				fmt.Fprintf(os.Stderr, "Error: invalid --git-cache-ttl %q: must not be negative\n", gitCacheTTL)
+				os.Exit(1)
+			}
+			cfg.GitCacheTTL = gitCacheTTL
+		}
+		var gitCacheTTLDuration time.Duration
+		if cfg.GitCacheTTL != "" {
+			// LoadConfig already validated the YAML value; ignore a zero result.
+			if ttl, err := time.ParseDuration(cfg.GitCacheTTL); err == nil {
+				gitCacheTTLDuration = ttl
+			}
 		}
 
 		// Handle input/output changed services files with proper priority:
@@ -398,6 +461,18 @@ Examples:
 			logger.Error(logging.CATEGORY_DISCOVERY, fmt.Sprintf("Discovery error: %v", discoveryErr))
 		}
 
+		// Restrict the resolved service list before smart orchestration, registry
+		// checks, display and changed-services output. Discovery has already
+		// merged explicit services, directory scans and the input file.
+		serviceTokens := append(append([]string{}, serviceFilter...), onlyFilter...)
+		filteredServices, err := cliutil.FilterServices(discoveryResult.Services, serviceTokens)
+		if err != nil {
+			logger.Error(logging.CATEGORY_DISCOVERY, fmt.Sprintf("Invalid service filter: %v", err))
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		discoveryResult.Services = filteredServices
+
 		// Smart orchestration if enabled (disabled by default for basic builds)
 		var servicesToBuild []discovery.DiscoveredService
 		var changedFiles map[string][]string // Track changed files for output
@@ -409,6 +484,7 @@ Examples:
 				Enabled:       cfg.Smart,
 				GitTracking:   cfg.GitTrack,
 				GitTrackDepth: cfg.GitTrackDepth,
+				GitCacheTTL:   gitCacheTTLDuration,
 				CacheEnabled:  cfg.Cache,
 				CacheLevel:    cache.RegistryCacheLevel, // Default to registry cache
 				CacheTTL:      24 * time.Hour,           // 24 hours TTL
@@ -427,20 +503,20 @@ Examples:
 			logger.Debug(logging.CATEGORY_SMART, orchestrator.GetStats(result))
 
 			// Log detailed decisions for each service
-			for serviceName, decision := range result.Decisions {
+			for servicePath, decision := range result.Decisions {
 				switch decision {
 				case smart.ForceBuild:
-					logger.Debug(logging.CATEGORY_SMART, fmt.Sprintf("%s: FORCE_BUILD (configured)", serviceName))
+					logger.Debug(logging.CATEGORY_SMART, fmt.Sprintf("%s: FORCE_BUILD (configured)", servicePath))
 				case smart.ConditionalBuild:
-					logger.Debug(logging.CATEGORY_SMART, fmt.Sprintf("%s: BUILD (changes detected)", serviceName))
+					logger.Debug(logging.CATEGORY_SMART, fmt.Sprintf("%s: BUILD (changes detected)", servicePath))
 				case smart.SkipBuild:
-					logger.Debug(logging.CATEGORY_SMART, fmt.Sprintf("%s: SKIP (no changes)", serviceName))
+					logger.Debug(logging.CATEGORY_SMART, fmt.Sprintf("%s: SKIP (no changes)", servicePath))
 				}
 			}
 
 			// Filter services that need building
 			for i, service := range discoveryResult.Services {
-				if decision, exists := result.Decisions[service.Name]; exists && decision != smart.SkipBuild {
+				if decision, exists := result.Decisions[service.Path]; exists && decision != smart.SkipBuild {
 					servicesToBuild = append(servicesToBuild, service)
 					// Update service with smart info
 					if i < len(result.ServiceStates) {
@@ -460,13 +536,20 @@ Examples:
 				logger.Debug(logging.CATEGORY_GIT, fmt.Sprintf("Git tracking enabled (depth: %d)", cfg.GitTrackDepth))
 				changedFiles = make(map[string][]string)
 				gitTracker := git.NewTracker()
+				if gitCacheTTLDuration > 0 {
+					gitTracker.SetGitCacheTTL(gitCacheTTLDuration)
+				}
+				if err := gitTracker.PreloadChanges(cfg.GitTrackDepth); err != nil {
+					logger.Warn(logging.CATEGORY_GIT, fmt.Sprintf("Failed to preload git changes: %v. Falling back to sequential checks.", err))
+				}
 				changesFound := false
 				for _, service := range servicesToBuild {
-					depth := cfg.GitTrackDepth
-					if depth == 0 {
-						depth = 2
+					files, err := gitTracker.GetChangedFiles(service.Path, cfg.GitTrackDepth)
+					if err != nil {
+						logger.Warn(logging.CATEGORY_GIT, fmt.Sprintf("Failed to get git changes for %s: %v", service.Name, err))
+						continue
 					}
-					if files, err := gitTracker.GetChangedFiles(service.Path, depth); err == nil && len(files) > 0 {
+					if len(files) > 0 {
 						changedFiles[service.Path] = files
 						changesFound = true
 						logger.Debug(logging.CATEGORY_GIT, fmt.Sprintf("Changes found in %s: %d files", service.Name, len(files)))
@@ -481,6 +564,31 @@ Examples:
 			for i := range servicesToBuild {
 				servicesToBuild[i].NeedsBuild = true
 			}
+		}
+
+		// Resolve the target platform once per service. The CLI flag wins over
+		// the per-service value, which wins over the global build.yaml value.
+		// An empty result leaves Docker on its host-native default.
+		platformChanged := cmd.Flags().Changed("platform")
+		if platformChanged {
+			// The CLI value is resolved after config.Validate, so check it here.
+			if err := config.ValidatePlatform(platform); err != nil {
+				logger.Error(logging.CATEGORY_CONFIG, err.Error())
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+		}
+		for i := range servicesToBuild {
+			servicesToBuild[i].Spec.Platform = config.ResolvePlatform(
+				platform, platformChanged, servicesToBuild[i].Spec.Platform, cfg.Platform)
+		}
+
+		// Validate BuildKit secrets before dry-run or build: secrets need the
+		// buildx path, and src files must exist inside their service directory.
+		if err := builder.ValidateSecretsForBuild(cfg, servicesToBuild); err != nil {
+			logger.Error(logging.CATEGORY_BUILD, fmt.Sprintf("Invalid secret configuration: %v", err))
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
 		}
 
 		// Root feature: Write changed services to file if requested (works with any command)
@@ -500,7 +608,10 @@ Examples:
 			}
 
 			if err := discovery.WriteChangedServicesFile(servicesForOutput, effectiveOutputFile); err != nil {
-				logger.Warn(logging.CATEGORY_CONFIG, fmt.Sprintf("Failed to write changed services file: %v", err))
+				// CI consumes this file; a stale file is worse than a hard failure.
+				logger.Error(logging.CATEGORY_CONFIG, fmt.Sprintf("Failed to write changed services file: %v", err))
+				fmt.Fprintf(os.Stderr, "Error: failed to write changed services file: %v\n", err)
+				os.Exit(1)
 			} else {
 				logger.Info(logging.CATEGORY_CONFIG, fmt.Sprintf("Changed services written: %d services", len(servicesForOutput)))
 			}
@@ -510,12 +621,16 @@ Examples:
 		if dryRun {
 			logger.Info(logging.CATEGORY_BUILD, fmt.Sprintf("Dry-run: %d of %d services would be built", len(servicesToBuild), len(discoveryResult.Services)))
 			for _, service := range servicesToBuild {
-				logger.Info(logging.CATEGORY_BUILD, fmt.Sprintf("  Would build: %s (%s:%s)", service.Name, service.ImageName, service.Tag))
+				target := ""
+				if service.Spec.Target != "" {
+					target = fmt.Sprintf(", target: %s", service.Spec.Target)
+				}
+				logger.Info(logging.CATEGORY_BUILD, fmt.Sprintf("  Would build: %s (%s:%s%s)", service.Name, service.ImageName, service.Tag, target))
 			}
 			for _, service := range discoveryResult.Services {
 				isBuilding := false
 				for _, toBuild := range servicesToBuild {
-					if toBuild.Name == service.Name {
+					if toBuild.Path == service.Path {
 						isBuilding = true
 						break
 					}
@@ -527,11 +642,8 @@ Examples:
 			return
 		}
 
-		// Resolve max processes (CLI flag overrides config)
-		maxProcs := maxProcesses
-		if maxProcs == 0 {
-			maxProcs = cfg.MaxProcesses
-		}
+		// Max processes: the CLI override was applied to cfg above and validated.
+		maxProcs := cfg.MaxProcesses
 
 		// Create new discovery result with filtered services
 		filteredResult := &discovery.DiscoveryResult{
@@ -582,11 +694,11 @@ Examples:
 			}
 
 			statusDisplay = display.New(os.Stderr, true)
-			serviceNames := make([]string, len(servicesToBuild))
+			serviceRefs := make([]display.ServiceRef, len(servicesToBuild))
 			for i, svc := range servicesToBuild {
-				serviceNames[i] = svc.Name
+				serviceRefs[i] = display.ServiceRef{ID: svc.Path, Name: svc.Name}
 			}
-			statusDisplay.Start(serviceNames, maxProcs, headerText)
+			statusDisplay.Start(serviceRefs, maxProcs, headerText)
 
 			// Set up SIGINT handler for clean Ctrl+C exit.
 			sigChan := make(chan os.Signal, 1)
@@ -610,14 +722,15 @@ Examples:
 
 		// Log build summary to build.log (and stdout in non-TTY mode).
 		logger.PrintSummary(map[string]interface{}{
-			"services_discovered": len(discoveryResult.Services),
-			"services_built":      summary.SuccessfulBuilds,
-			"services_failed":     summary.FailedBuilds,
-			"build_duration":      buildDuration,
+			"services_discovered":  len(discoveryResult.Services),
+			"services_built":       summary.SuccessfulBuilds,
+			"services_failed":      summary.FailedBuilds,
+			"services_push_failed": summary.FailedPushes,
+			"build_duration":       buildDuration,
 		})
 
-		// Exit with error code if there were build failures
-		if summary.FailedBuilds > 0 {
+		// Exit with error code if there were build or push failures
+		if summary.FailedBuilds > 0 || summary.FailedPushes > 0 {
 			os.Exit(1)
 		}
 	},
@@ -651,11 +764,15 @@ func init() {
 	buildCmd.Flags().StringVar(&servicesDir, "services-dir", "", "Comma-separated list of directories to scan for service definitions (overrides config file)")
 	buildCmd.Flags().StringVar(&inputChangedServices, "input-changed-services", "", "Path to a file containing a newline-separated list of service names to build selectively")
 	buildCmd.Flags().StringVar(&outputChangedServices, "output-changed-services", "", "Path to output file where the list of changed services will be written for CI/CD integration")
+	buildCmd.Flags().StringSliceVar(&serviceFilter, "service", nil, "Build only the given services (repeatable or comma-separated; matches name, image_name or path, case-insensitive; alias: --only)")
+	buildCmd.Flags().StringSliceVar(&onlyFilter, "only", nil, "Alias for --service (repeatable or comma-separated)")
+	_ = buildCmd.Flags().MarkHidden("only")
 
 	buildCmd.Flags().BoolVar(&gitTrack, "git-track", false, "Enable git change tracking")
-	buildCmd.Flags().IntVar(&depth, "depth", 2, "Git tracking depth (0 for full history, default 2)")
+	buildCmd.Flags().IntVar(&depth, "depth", 2, "Git tracking depth (0 for full history, default 2; depth 1 is invalid); applies whenever git tracking is enabled, including via build.yaml")
 
 	buildCmd.Flags().BoolVar(&cacheEnabled, "cache", false, "Enable multi-level build caching (layer, local hash, and registry cache)")
+	buildCmd.Flags().Lookup("cache").Deprecated = "deprecated: does not affect build decisions; use --git-track for change detection or --cache-type for BuildKit caching"
 	buildCmd.Flags().BoolVar(&forceRebuild, "force", false, "Force rebuild of all services, ignoring cache and change detection")
 	buildCmd.Flags().BoolVar(&smartEnabled, "smart", false, "Enable smart build orchestration with automatic dependency analysis and optimization")
 	buildCmd.Flags().BoolVar(&useGAR, "use-gar", false, "Use Google Artifact Registry naming convention for image tags (alternative to --registry-url)")
@@ -666,10 +783,12 @@ func init() {
 	buildCmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview what would be built without executing Docker builds")
 	buildCmd.Flags().IntVar(&pushConcurrency, "push-concurrency", 0, "Maximum concurrent image pushes to registry (default: 2)")
 	buildCmd.Flags().StringVar(&cacheType, "cache-type", "", "BuildKit cache mode: none, inline, registry (default: inline)")
+	buildCmd.Flags().StringVar(&platform, "platform", "", "Target platform for builds (e.g. linux/amd64); overrides build.yaml platform")
 
 	// Cache TTL flags
-	buildCmd.Flags().StringVar(&gitCacheTTL, "git-cache-ttl", "", "Git operation cache TTL (Go duration format, e.g. \"5m\", \"1h\")")
+	buildCmd.Flags().StringVar(&gitCacheTTL, "git-cache-ttl", "", "Git operation cache TTL (Go duration format, e.g. \"5m\", \"1h\"; \"0s\" means no override)")
 	buildCmd.Flags().StringVar(&cacheTTL, "cache-ttl", "", "Build cache TTL (Go duration format, e.g. \"24h\", \"72h\")")
+	buildCmd.Flags().Lookup("cache-ttl").Deprecated = "deprecated: does not affect build decisions; use --git-cache-ttl for git cache TTL or --cache-type for BuildKit caching"
 
 	// Reuse config path flag for config validate command
 	configValidateCmd.Flags().StringVarP(&configPath, "config", "c", "build.yaml", "Path to the build.yaml configuration file")

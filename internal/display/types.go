@@ -13,9 +13,17 @@ const (
 	StateFailed                       // Failed
 )
 
+// ServiceRef identifies one service for display registration. ID is the
+// unique service path; Name is display-only and may collide across services.
+type ServiceRef struct {
+	ID   string
+	Name string
+}
+
 // ServiceStatus holds the live status of one service during a build.
 type ServiceStatus struct {
-	Name       string
+	ID         string // unique service path; all matching uses ID, never Name
+	Name       string // display-only; may collide across services
 	State      ServiceState
 	DockerLine string        // latest --progress=plain output line (Building/Pushing only)
 	Elapsed    time.Duration // time since current state began

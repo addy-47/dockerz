@@ -34,6 +34,10 @@ global_tag: latest
 # Override with --max-processes flag
 max_processes: 4
 
+# Target platform for all builds, e.g. linux/amd64 (empty = host-native default)
+# Per-service platform overrides this; --platform overrides both
+platform:
+
 # Whether to use Google Artifact Registry for image naming and pushing
 # When true: images use GAR naming (region-docker.pkg.dev/project/gar/service:tag)
 # When false: images use local naming (service:tag)
@@ -62,8 +66,7 @@ git_track: false
 # Can be set with --depth <number>
 git_track_depth: 2
 
-# Enable build caching to speed up rebuilds of unchanged services
-# Use --cache flag to enable
+# Deprecated: prefer git_track for change detection and cache_type for BuildKit caching
 cache: false
 
 # Force rebuild all services regardless of smart features
@@ -106,6 +109,10 @@ services:
   # - name: services/api
   #   image_name: my-api-service    # Optional custom image name
   #   tag: v1.0.0                   # Optional service-specific tag
+  #   platform: linux/amd64         # Optional target platform (overrides global)
+  #   dockerfile: docker/Dockerfile.prod  # Optional custom Dockerfile
+  #   build_args:                   # Optional --build-arg values
+  #     VITE_MODE: production
 
   # - name: services/web-frontend
   #   image_name: my-web-app        # Optional custom image name
@@ -121,7 +128,7 @@ services:
 #   dockerz build --project my-prod-project --region us-east1 --tag v2.1.0
 #
 # Smart build with git tracking (CI/CD):
-#   dockerz build --smart --git-track --cache --output-changed-services changed.txt
+#   dockerz build --smart --git-track --output-changed-services changed.txt
 #
 # Build specific services only:
 #   dockerz build --services-dir=backend,frontend

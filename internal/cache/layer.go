@@ -26,7 +26,7 @@ func NewLayerCache(config *CacheConfig) *LayerCache {
 
 // Get retrieves a cache entry from layer cache
 func (l *LayerCache) Get(serviceName string) (*CacheEntry, bool) {
-	cacheFile := filepath.Join(l.cacheDir, fmt.Sprintf("%s-layer.json", serviceName))
+	cacheFile := filepath.Join(l.cacheDir, fmt.Sprintf("%s-layer.json", cacheKey(serviceName)))
 
 	data, err := os.ReadFile(cacheFile)
 	if err != nil {
@@ -35,6 +35,11 @@ func (l *LayerCache) Get(serviceName string) (*CacheEntry, bool) {
 
 	var entry CacheEntry
 	if err := json.Unmarshal(data, &entry); err != nil {
+		return nil, false
+	}
+
+	// cacheKey maps distinct names (a/b and a_b) to the same file.
+	if entry.ServiceName != serviceName {
 		return nil, false
 	}
 
@@ -49,7 +54,7 @@ func (l *LayerCache) Get(serviceName string) (*CacheEntry, bool) {
 
 // Set stores a cache entry in layer cache
 func (l *LayerCache) Set(entry *CacheEntry) error {
-	cacheFile := filepath.Join(l.cacheDir, fmt.Sprintf("%s-layer.json", entry.ServiceName))
+	cacheFile := filepath.Join(l.cacheDir, fmt.Sprintf("%s-layer.json", cacheKey(entry.ServiceName)))
 
 	data, err := json.MarshalIndent(entry, "", "  ")
 	if err != nil {
@@ -61,7 +66,7 @@ func (l *LayerCache) Set(entry *CacheEntry) error {
 
 // Clear removes a cache entry
 func (l *LayerCache) Clear(serviceName string) error {
-	cacheFile := filepath.Join(l.cacheDir, fmt.Sprintf("%s-layer.json", serviceName))
+	cacheFile := filepath.Join(l.cacheDir, fmt.Sprintf("%s-layer.json", cacheKey(serviceName)))
 	return os.Remove(cacheFile)
 }
 

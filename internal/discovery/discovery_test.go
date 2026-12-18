@@ -3,6 +3,8 @@ package discovery
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/addy-47/dockerz/internal/config"
@@ -111,16 +113,22 @@ func TestIsExcludedDirectory(t *testing.T) {
 	}
 }
 
+// SCENE:   duplicate discovered services are collapsed to one per path.
+// SEAM:    deduplicateServices -> the surviving slice (first occurrence wins).
+// ASSERTS: length, surviving path order, and the surviving name for a shared path.
+// MUTANT:  keep the last occurrence instead of the first (append on every hit).
 func TestDeduplicateServices(t *testing.T) {
 	tests := []struct {
-		name     string
-		services []DiscoveredService
-		wantLen  int
+		name      string
+		services  []DiscoveredService
+		wantPaths []string
+		wantNames []string
 	}{
 		{
-			name:     "empty slice",
-			services: []DiscoveredService{},
-			wantLen:  0,
+			name:      "empty slice",
+			services:  []DiscoveredService{},
+			wantPaths: []string{},
+			wantNames: []string{},
 		},
 		{
 			name: "no duplicates",
@@ -129,7 +137,8 @@ func TestDeduplicateServices(t *testing.T) {
 				{Path: "services/backend", Name: "backend"},
 				{Path: "services/frontend", Name: "frontend"},
 			},
-			wantLen: 3,
+			wantPaths: []string{"services/api", "services/backend", "services/frontend"},
+			wantNames: []string{"api", "backend", "frontend"},
 		},
 		{
 			name: "with duplicates",
@@ -140,7 +149,8 @@ func TestDeduplicateServices(t *testing.T) {
 				{Path: "services/frontend", Name: "frontend"},
 				{Path: "services/backend", Name: "backend"}, // duplicate
 			},
-			wantLen: 3,
+			wantPaths: []string{"services/api", "services/backend", "services/frontend"},
+			wantNames: []string{"api", "backend", "frontend"},
 		},
 		{
 			name: "all duplicates",
@@ -149,7 +159,8 @@ func TestDeduplicateServices(t *testing.T) {
 				{Path: "services/api", Name: "api"},
 				{Path: "services/api", Name: "api"},
 			},
-			wantLen: 1,
+			wantPaths: []string{"services/api"},
+			wantNames: []string{"api"},
 		},
 		{
 			name: "same path different name",
@@ -157,15 +168,22 @@ func TestDeduplicateServices(t *testing.T) {
 				{Path: "services/api", Name: "api"},
 				{Path: "services/api", Name: "api-v2"}, // same path, should dedup
 			},
-			wantLen: 1,
+			wantPaths: []string{"services/api"},
+			wantNames: []string{"api"},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := deduplicateServices(tt.services)
-			if len(got) != tt.wantLen {
-				t.Errorf("deduplicateServices() returned %d services, want %d", len(got), tt.wantLen)
+			if len(got) != len(tt.wantPaths) {
+				t.Fatalf("deduplicateServices() returned %d services, want %d", len(got), len(tt.wantPaths))
+			}
+			for i := range tt.wantPaths {
+				if got[i].Path != tt.wantPaths[i] || got[i].Name != tt.wantNames[i] {
+					t.Errorf("deduplicateServices()[%d] = %s/%s, want %s/%s",
+						i, got[i].Path, got[i].Name, tt.wantPaths[i], tt.wantNames[i])
+				}
 			}
 		})
 	}
@@ -179,7 +197,7 @@ func TestValidateDockerfile(t *testing.T) {
 			t.Fatalf("failed to create Dockerfile: %v", err)
 		}
 
-		err := ValidateDockerfile(tmpDir)
+		err := ValidateDockerfile(tmpDir, "")
 		if err != nil {
 			t.Errorf("ValidateDockerfile() unexpected error: %v", err)
 		}
@@ -189,16 +207,56 @@ func TestValidateDockerfile(t *testing.T) {
 		tmpDir := t.TempDir()
 		// No Dockerfile created
 
-		err := ValidateDockerfile(tmpDir)
+		err := ValidateDockerfile(tmpDir, "")
 		if err == nil {
 			t.Error("ValidateDockerfile() expected error for missing Dockerfile")
 		}
 	})
 
 	t.Run("path does not exist", func(t *testing.T) {
-		err := ValidateDockerfile("/nonexistent/path")
+		err := ValidateDockerfile("/nonexistent/path", "")
 		if err == nil {
 			t.Error("ValidateDockerfile() expected error for nonexistent path")
+		}
+	})
+
+	t.Run("custom dockerfile in subdirectory", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(tmpDir, "docker"), 0755); err != nil {
+			t.Fatalf("failed to create dir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, "docker", "Dockerfile.prod"), []byte("FROM alpine"), 0644); err != nil {
+			t.Fatalf("failed to create Dockerfile: %v", err)
+		}
+
+		if err := ValidateDockerfile(tmpDir, "docker/Dockerfile.prod"); err != nil {
+			t.Errorf("ValidateDockerfile() unexpected error: %v", err)
+		}
+	})
+
+	t.Run("custom dockerfile missing", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(tmpDir, "Dockerfile"), []byte("FROM alpine"), 0644); err != nil {
+			t.Fatalf("failed to create Dockerfile: %v", err)
+		}
+
+		if err := ValidateDockerfile(tmpDir, "Dockerfile.prod"); err == nil {
+			t.Error("ValidateDockerfile() expected error for missing custom Dockerfile")
+		}
+	})
+
+	t.Run("rejects escape outside service directory", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		for _, dockerfile := range []string{"../Dockerfile", "../../etc/passwd", "docker/../../Dockerfile"} {
+			if err := ValidateDockerfile(tmpDir, dockerfile); err == nil {
+				t.Errorf("ValidateDockerfile(%q) expected containment error", dockerfile)
+			}
+		}
+	})
+
+	t.Run("rejects absolute path", func(t *testing.T) {
+		if err := ValidateDockerfile(t.TempDir(), "/etc/passwd"); err == nil {
+			t.Error("ValidateDockerfile() expected error for absolute dockerfile")
 		}
 	})
 }
@@ -261,37 +319,16 @@ func TestWalkForDockerfiles_Basic(t *testing.T) {
 
 func TestDiscoverExplicitServices(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
 
 	// Create a service with Dockerfile
-	svcDir := filepath.Join(tmpDir, "api")
+	svcDir := "api"
 	if err := os.MkdirAll(svcDir, 0755); err != nil {
 		t.Fatalf("failed to create service dir: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(svcDir, "Dockerfile"), []byte("FROM alpine"), 0644); err != nil {
 		t.Fatalf("failed to create Dockerfile: %v", err)
 	}
-
-	t.Run("valid service", func(t *testing.T) {
-		cfg := &config.Config{
-			Services: []config.Service{
-				{Name: svcDir, ImageName: "my-api", Tag: "v1.0.0"},
-			},
-		}
-
-		svcs, errs := discoverExplicitServices(cfg, "latest")
-		if len(errs) > 0 {
-			t.Fatalf("discoverExplicitServices() returned errors: %v", errs)
-		}
-		if len(svcs) != 1 {
-			t.Fatalf("discoverExplicitServices() returned %d services, want 1", len(svcs))
-		}
-		if svcs[0].ImageName != "my-api" {
-			t.Errorf("ImageName = %q, want %q", svcs[0].ImageName, "my-api")
-		}
-		if svcs[0].Tag != "v1.0.0" {
-			t.Errorf("Tag = %q, want %q", svcs[0].Tag, "v1.0.0")
-		}
-	})
 
 	t.Run("missing name", func(t *testing.T) {
 		cfg := &config.Config{
@@ -312,7 +349,7 @@ func TestDiscoverExplicitServices(t *testing.T) {
 	t.Run("no Dockerfile", func(t *testing.T) {
 		cfg := &config.Config{
 			Services: []config.Service{
-				{Name: "/nonexistent/path"},
+				{Name: "nonexistent/path"},
 			},
 		}
 
@@ -337,11 +374,55 @@ func TestDiscoverExplicitServices(t *testing.T) {
 	})
 }
 
+func TestDiscoverExplicitServicesCarriesSpec(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+	svcDir := "api"
+	if err := os.MkdirAll(svcDir, 0755); err != nil {
+		t.Fatalf("failed to create service dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(svcDir, "Dockerfile"), []byte("FROM alpine"), 0644); err != nil {
+		t.Fatalf("failed to create Dockerfile: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(svcDir, "docker"), 0755); err != nil {
+		t.Fatalf("failed to create docker dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(svcDir, "docker", "Dockerfile.prod"), []byte("FROM alpine"), 0644); err != nil {
+		t.Fatalf("failed to create custom Dockerfile: %v", err)
+	}
+
+	want := config.Service{
+		Name:       svcDir,
+		ImageName:  "my-api",
+		Tag:        "v1.0.0",
+		Target:     "runtime",
+		Platform:   "linux/amd64",
+		BuildArgs:  map[string]string{"HTTP_PROXY": "http://proxy", "VERSION": "1.2.3"},
+		Dockerfile: "docker/Dockerfile.prod",
+	}
+	cfg := &config.Config{Services: []config.Service{want}}
+
+	svcs, errs := discoverExplicitServices(cfg, "latest")
+	if len(errs) > 0 {
+		t.Fatalf("discoverExplicitServices() returned errors: %v", errs)
+	}
+	if len(svcs) != 1 {
+		t.Fatalf("discoverExplicitServices() returned %d services, want 1", len(svcs))
+	}
+	if !reflect.DeepEqual(svcs[0].Spec, want) {
+		t.Errorf("Spec = %+v, want %+v", svcs[0].Spec, want)
+	}
+	if svcs[0].ImageName != "my-api" || svcs[0].Tag != "v1.0.0" {
+		t.Errorf("ImageName/Tag = %q/%q, want my-api/v1.0.0", svcs[0].ImageName, svcs[0].Tag)
+	}
+}
+
 func TestDiscoverFromInputFile(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
 
 	// Create a service with Dockerfile
-	svcDir := filepath.Join(tmpDir, "api")
+	svcDir := "api"
 	if err := os.MkdirAll(svcDir, 0755); err != nil {
 		t.Fatalf("failed to create service dir: %v", err)
 	}
@@ -395,7 +476,7 @@ func TestDiscoverFromInputFile(t *testing.T) {
 
 	t.Run("service without Dockerfile", func(t *testing.T) {
 		inputFile := filepath.Join(tmpDir, "missing.txt")
-		content := "/nonexistent/service\n"
+		content := "nonexistent/service\n"
 		if err := os.WriteFile(inputFile, []byte(content), 0644); err != nil {
 			t.Fatalf("failed to write input file: %v", err)
 		}
@@ -458,5 +539,116 @@ func TestDiscoverServices_AutoDiscovery(t *testing.T) {
 	}
 	if !found["backend"] {
 		t.Error("service 'backend' not found")
+	}
+}
+
+func TestContainedPath(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+
+	inside := filepath.Join(tmpDir, "services", "api")
+	outside := filepath.Join(t.TempDir(), "api")
+
+	tests := []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		{name: "relative inside", path: "services/api"},
+		{name: "dot inside", path: "."},
+		{name: "absolute inside", path: inside},
+		{name: "parent escape", path: "../../etc/x", wantErr: true},
+		{name: "bare parent", path: "..", wantErr: true},
+		{name: "absolute outside root", path: outside, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := containedPath(".", tt.path)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("containedPath(%q) error = %v, wantErr = %v", tt.path, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateTag(t *testing.T) {
+	tests := []struct {
+		name    string
+		tag     string
+		wantErr bool
+	}{
+		{name: "empty allowed", tag: ""},
+		{name: "simple", tag: "latest"},
+		{name: "semver", tag: "v1.2.3"},
+		{name: "underscore start", tag: "_build"},
+		{name: "space injection", tag: "latest --push=false", wantErr: true},
+		{name: "leading dash", tag: "-latest", wantErr: true},
+		{name: "leading dot", tag: ".hidden", wantErr: true},
+		{name: "slash", tag: "a/b", wantErr: true},
+		{name: "too long", tag: strings.Repeat("a", 129), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateTag(tt.tag)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("ValidateTag(%q) error = %v, wantErr = %v", tt.tag, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestDiscoverServicesTagValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+	if err := os.MkdirAll("api", 0755); err != nil {
+		t.Fatalf("failed to create service dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join("api", "Dockerfile"), []byte("FROM alpine"), 0644); err != nil {
+		t.Fatalf("failed to create Dockerfile: %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		tag     string
+		wantErr bool
+		wantTag string
+	}{
+		{name: "valid tag", tag: "v1.2.3", wantTag: "v1.2.3"},
+		{name: "empty uses default", tag: "", wantTag: "latest"},
+		{name: "flag injection", tag: "latest --push=false", wantErr: true},
+		{name: "leading dash", tag: "-x", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{Services: []config.Service{{Name: "api", Tag: tt.tag}}}
+			result, err := DiscoverServices(cfg, "latest")
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("DiscoverServices() error = %v, wantErr = %v", err, tt.wantErr)
+			}
+			if tt.wantErr {
+				return
+			}
+			if len(result.Services) != 1 || result.Services[0].Tag != tt.wantTag {
+				t.Errorf("services = %+v, want one with tag %q", result.Services, tt.wantTag)
+			}
+		})
+	}
+}
+
+func TestDiscoverFromInputFileRejectsTraversal(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Chdir(tmpDir)
+
+	inputFile := filepath.Join(tmpDir, "services.txt")
+	if err := os.WriteFile(inputFile, []byte("../../etc/x\n"), 0644); err != nil {
+		t.Fatalf("failed to write input file: %v", err)
+	}
+
+	svcs, errs := discoverFromInputFile(inputFile, "latest")
+	if len(svcs) != 0 {
+		t.Errorf("expected 0 services, got %d", len(svcs))
+	}
+	if len(errs) == 0 {
+		t.Error("expected an error for a path escaping the project root")
 	}
 }

@@ -19,12 +19,57 @@ func NewTracker() *Tracker {
 	}
 }
 
+// diffRef returns the commit ref a depth-limited diff starts from.
+//
+//   - depth 0 means full history: diff against the oldest root commit.
+//   - depth N > 0 means the last N commits: diff against HEAD~(N-1).
+//
+// A depth larger than the available history falls back to the empty tree, so
+// the files of the initial commit still count as changes instead of erroring.
+func diffRef(depth int) (string, error) {
+	if depth < 0 {
+		return "", fmt.Errorf("invalid git depth %d: must not be negative", depth)
+	}
+	if depth == 0 {
+		return rootRef()
+	}
+	ref := fmt.Sprintf("HEAD~%d", depth-1)
+	if err := exec.Command("git", "rev-parse", "--verify", "--quiet", ref+"^{commit}").Run(); err != nil {
+		return emptyTreeRef()
+	}
+	return ref, nil
+}
+
+// rootRef returns the oldest root commit of HEAD.
+// git rev-list lists commits newest first, so the last line is the oldest root.
+// Diffing against it is a safe over-approximation for full history: every file
+// that differs from HEAD is reported, including files from other root lineages.
+func rootRef() (string, error) {
+	out, err := exec.Command("git", "rev-list", "--max-parents=0", "HEAD").Output()
+	if err != nil {
+		return "", fmt.Errorf("failed to find root commit: %w", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[len(lines)-1]) == "" {
+		return "", fmt.Errorf("no commits found")
+	}
+	return strings.TrimSpace(lines[len(lines)-1]), nil
+}
+
+// emptyTreeRef returns the hash of the empty tree for this repository's
+// object format (SHA-1 or SHA-256).
+func emptyTreeRef() (string, error) {
+	cmd := exec.Command("git", "hash-object", "-t", "tree", "--stdin")
+	cmd.Stdin = strings.NewReader("")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve empty tree: %w", err)
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
 // PreloadChanges preloads all uncommitted and commit-based changes for the entire repository
 func (t *Tracker) PreloadChanges(depth int) error {
-	if depth < 2 {
-		depth = 2
-	}
-
 	gitRoot, err := t.getGitRoot()
 	if err != nil {
 		return fmt.Errorf("PreloadChanges: failed to get git root: %w", err)
@@ -38,9 +83,10 @@ func (t *Tracker) PreloadChanges(depth int) error {
 		return fmt.Errorf("failed to preload git status: %w", err)
 	}
 
-	var statusFiles []string
-	lines := strings.Split(strings.TrimSpace(string(statusOutput)), "\n")
-	for _, line := range lines {
+	statusFiles := []string{}
+	// Do not trim the whole output before splitting: that removes the leading
+	// space of a first unstaged entry (" M path") and shifts the path.
+	for _, line := range strings.Split(string(statusOutput), "\n") {
 		if len(line) >= 4 {
 			statusFiles = append(statusFiles, strings.TrimSpace(line[3:]))
 		}
@@ -48,7 +94,14 @@ func (t *Tracker) PreloadChanges(depth int) error {
 	t.allUncommittedChanges = statusFiles
 
 	// 2. Preload commit changes
-	fromCommit := fmt.Sprintf("HEAD~%d", depth-1)
+	fromCommit, err := diffRef(depth)
+	if err != nil {
+		if t.logger != nil {
+			t.logger.Warn(logging.CATEGORY_GIT, fmt.Sprintf("Git history unavailable for depth %d: %v", depth, err))
+		}
+		t.allCommitChanges[depth] = []string{}
+		return nil
+	}
 	diffCmd := exec.Command("git", "diff", "--name-only", fromCommit, "HEAD")
 	diffCmd.Dir = gitRoot
 	diffOutput, err := diffCmd.Output()
@@ -269,9 +322,11 @@ func (t *Tracker) getUncommittedChanges(servicePath string) ([]string, error) {
 	}
 
 	var changedFiles []string
-	lines := strings.Split(strings.TrimSpace(string(output)), "\n")
 
-	for _, line := range lines {
+	// Split the raw output. Trimming it first would drop the leading space of
+	// the first unstaged entry (" M path"), so line[3:] would slice into the
+	// path and the service filter would silently discard it.
+	for _, line := range strings.Split(string(output), "\n") {
 		if line == "" {
 			continue
 		}
@@ -295,10 +350,6 @@ func (t *Tracker) getUncommittedChanges(servicePath string) ([]string, error) {
 
 // getCommitChanges gets files changed in recent commits (git diff HEAD~N HEAD)
 func (t *Tracker) getCommitChanges(servicePath string, depth int) ([]string, error) {
-	if depth < 2 {
-		depth = 2 // Minimum depth for comparing 2 commits (HEAD vs HEAD~1)
-	}
-
 	// Use preloaded data if available
 	if files, ok := t.allCommitChanges[depth]; ok {
 		var changedFiles []string
@@ -317,12 +368,16 @@ func (t *Tracker) getCommitChanges(servicePath string, depth int) ([]string, err
 		return nil, fmt.Errorf("not a git repository at %s: %w", servicePath, err)
 	}
 
-	// Calculate the comparison range: HEAD~(depth-1) to HEAD
-	// depth=2 means compare last 2 commits: HEAD~1..HEAD
-	// depth=3 means compare last 3 commits: HEAD~2..HEAD
-	fromCommit := fmt.Sprintf("HEAD~%d", depth-1)
+	// Calculate the comparison range: HEAD~(depth-1) to HEAD, or the oldest
+	// root commit for depth 0. Depth beyond the history falls back to the
+	// empty tree.
+	fromCommit, err := diffRef(depth)
+	if err != nil {
+		// No comparable history (for example, no commits yet).
+		return []string{}, nil
+	}
 
-	// git diff --name-only HEAD~N HEAD -- servicePath
+	// git diff --name-only <from> HEAD -- servicePath
 	cmd := exec.Command("git", "diff", "--name-only", fromCommit, "HEAD", "--", servicePath)
 	cmd.Dir = gitRoot
 	output, err := cmd.Output()
