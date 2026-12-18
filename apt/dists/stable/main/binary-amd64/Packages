@@ -66,3 +66,20 @@ Description: Docker orchestration tool for smart, parallel builds
  multiple Docker images in parallel with intelligent change
  detection, multi-level caching, and smart build orchestration.
 
+Package: dockerz
+Version: 3.3.0
+Architecture: amd64
+Maintainer: Adhbhut Gupta <adhbutg@gmail.com>
+Filename: pool/main/dockerz/dockerz_3.3.0_amd64.deb
+Size: 4411034
+MD5sum: 42a2b642817be4af35ed5df171c75e0b
+SHA1: e8e634a78d64c8babc1e7bcf6dad0fa0c9e06cdb
+SHA256: 9be5a0255ec74f941ae3b785e5b67e2b24fc543c1dafbf047c39aa083e161d97
+Section: devel
+Priority: optional
+Homepage: https://github.com/addy-47/dockerz
+Description: Docker orchestration tool for smart, parallel builds
+ dockerz is a high-performance CLI tool for building and pushing
+ multiple Docker images in parallel with intelligent change
+ detection, multi-level caching, and smart build orchestration.
+
